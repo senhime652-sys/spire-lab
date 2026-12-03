@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsTestProject>false</IsTestProject>
+    <Sts2AssemblyDir Condition="'$(Sts2AssemblyDir)' == ''">D:\game\steamapps\common\Slay the Spire 2\data_sts2_windows_x86_64</Sts2AssemblyDir>
+    <CthunContractAssembly Condition="'$(CthunContractAssembly)' == ''">$(MSBuildProjectDirectory)\..\..\..\CthunMod\bin\Release\net9.0\CthunMod.dll</CthunContractAssembly>
+    <BaseLibContractAssembly Condition="'$(BaseLibContractAssembly)' == ''">D:\game\steamapps\workshop\content\2868840\3737335127\BaseLib\BaseLib.dll</BaseLibContractAssembly>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/SpireLab/SpireLab.csproj" />
+    <Reference Include="sts2" HintPath="$(Sts2AssemblyDir)\sts2.dll" />
+    <Reference Include="0Harmony" HintPath="$(Sts2AssemblyDir)\0Harmony.dll" />
+    <Reference Include="GodotSharp" HintPath="$(Sts2AssemblyDir)\GodotSharp.dll" />
+  </ItemGroup>
+  <Target Name="RunP0Contracts" BeforeTargets="VSTest" DependsOnTargets="Build">
+    <Error Condition="!Exists('$(CthunContractAssembly)')" Text="Provide a built CthunMod DLL via -p:CthunContractAssembly=path." />
+    <Error Condition="!Exists('$(BaseLibContractAssembly)')" Text="Provide the BaseLib DLL via -p:BaseLibContractAssembly=path." />
+    <Exec Command="&quot;$(DOTNET_HOST_PATH)&quot; &quot;$(TargetPath)&quot; &quot;$(CthunContractAssembly)&quot; &quot;$(BaseLibContractAssembly)&quot;" />
+  </Target>
+</Project>
