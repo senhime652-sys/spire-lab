@@ -1,9 +1,15 @@
 # Spire Lab（尖塔实验室）
 
-面向《杀戮尖塔 2》（Slay the Spire 2, `v0.114.0`）玩家与角色 MOD 开发者的**开源、独立、零 `.pck` 依赖**单人战斗沙盒与构筑研究工具。支持原版全角色与任意已加载的第三方 MOD 角色。
+**[中文](#中文说明) | [English](#english)**
 
-- **Steam 创意工坊**：https://steamcommunity.com/sharedfiles/filedetails/?id=3849983072
-- **GitHub / 问题反馈（Issues）**：https://github.com/senhime652-sys/spire-lab/issues
+- **Steam Workshop / 创意工坊**：https://steamcommunity.com/sharedfiles/filedetails/?id=3849983072
+- **GitHub / Issues**：https://github.com/senhime652-sys/spire-lab/issues
+
+---
+
+## 中文说明
+
+面向《杀戮尖塔 2》（Slay the Spire 2, `v0.114.0`）玩家与角色 MOD 开发者的**开源、独立、零 `.pck` 依赖**单人战斗沙盒与构筑研究工具。支持原版全角色与任意已加载的第三方 MOD 角色。
 
 ---
 
@@ -126,3 +132,63 @@ dotnet build src/SpireLab/SpireLab.csproj -c Release -p:Sts2AssemblyDir="D:\game
 - `lab_load <snapshot_id_or_path>`：按快照 RNG 启动战斗
 - `lab_branch <snapshot_id> <reward_node_id> <option_index|skip>`：生成历史决策反事实分叉
 - `lab_check`：检查隔离补丁与扩展适配器自检状态
+
+---
+
+## English
+
+**Spire Lab** is an open-source, lightweight, zero-`.pck` singleplayer combat sandbox, native draft lab, and deckbuilding research tool for **Slay the Spire 2 (`v0.114.0`)**. It works out of the box with all vanilla characters and any loaded third-party character mod.
+
+### Key Features
+
+1. **Disposable Singleplayer Combat Sandbox (Zero Save Pollution)**
+   - Launch directly from the main menu with per-character isolated presets (every character starts with its own native starter loadout).
+   - Pick any enemy encounter (searchable by name or ID), ascension, seed, and HP, then retry with the **same seed** (reproducing opening shuffle & enemy intents) or a **fresh seed**.
+   - **7 Isolation Hooks + SL Mod Compatibility**: Suppresses victory/defeat progression, formal `SaveRun` writes, progress saves, enemy discovery, and run history during lab fights. Automatically redirects third-party pause-menu SL/QuickRestart buttons (`S & L`, `QuickRestart`, etc.) to same-seed lab retry during sandbox fights while leaving normal runs untouched.
+
+2. **In-Game Loadout Editor**
+   - Browse and search cards, relics, and potions by character pool or all pools, adjust gold, upgrade/downgrade/duplicate/remove cards, preview in the native STS2 deck viewer, and save custom presets per character.
+
+3. **Native Draft Lab**
+   - Uses an isolated non-saving `RunState` with native `CardFactory.CreateForReward` (authentic rarity odds offset & upgrade rolls) hosted inside STS2's native post-combat `NCardRewardSelectionScreen`.
+
+4. **Opt-In Pre-Combat Snapshots & Counterfactual Decision Branching**
+   - **Disabled by default**: toggle per run on the Singleplayer Character Select screen (top-right stone button), in Spire Lab, or mid-run.
+   - Captures pre-combat snapshots (`RunRng`/`PlayerRng` counters, deck with per-card `instance_uid`, relics, potions, card reward history, and downstream `Upgrade`/`Remove`/`Transform`/`Enchant` lineage).
+   - Branch any historical card reward choice into an independent branch file without altering the original snapshot; refuses silent edits and lists exact lineage conflicts if the originally picked card was later modified.
+
+5. **Local Data Export (CSV + Markdown)**
+   - Automatically appends sandbox combat outcomes to `%AppData%\SlayTheSpire2\spire_lab\exports\combat_results.jsonl` and exports summary Markdown reports + CSV tables with one click (`Export Data` or `lab_export`).
+
+6. **Universal Character Mod Mapping (`spire_lab_adapter.json`)**
+   - Third-party character mod authors can bundle a `spire_lab_adapter.json` in their mod folder (or `%AppData%\SlayTheSpire2\spire_lab\adapters\`) to map custom in-combat status readouts, quick-test action buttons, bundled presets, and telemetry isolation without modifying Spire Lab.
+
+### Boundaries, Known Issues & Privacy
+
+- **Singleplayer Only**: Not supported in multiplayer lobbies (`affects_gameplay: true`; disable when playing multiplayer).
+- **Save Backup Recommended**: Although 7 isolation hooks protect formal saves during sandbox fights, STS2 is in active Early Access and mod combinations vary. Always back up `%AppData%\SlayTheSpire2\` before first use.
+- **100% Local, Zero Telemetry**: Snapshot recording is opt-in (OFF by default). All presets, snapshots, branches, and exports are stored locally under `%AppData%\SlayTheSpire2\spire_lab\` with zero network requests or data collection.
+- **Known Limitations (v0.2.0)**:
+  - Targets STS2 `v0.114.0` (.NET 9); game updates may require hook updates.
+  - Some third-party character mods that rely on full map initialization may misbehave when launched straight into combat.
+  - Counterfactual branches restore opening RNG counters only; altering deck composition naturally diverges subsequent draw/RNG streams.
+  - Native draft currently defaults to Act 1 upgrade odds with `6 Regular + 2 Elite + 1 Boss` rounds.
+
+### Build & Install
+
+Requires .NET 9 SDK:
+
+```powershell
+dotnet build src/SpireLab/SpireLab.csproj -c Release -p:Sts2AssemblyDir="<path-to-data_sts2_windows_x86_64>"
+```
+
+Copy `src/SpireLab/bin/Release/net9.0/SpireLab.dll` and `SpireLab.json` into `<STS2>/mods/SpireLab/`.
+
+### Acknowledgements & License
+
+Released under the **MIT License** ([LICENSE](LICENSE)). Built with lawful adaptation and reference from:
+
+- **[STS2Dojo](https://github.com/carlineng/STS2Dojo)** (MIT License, Copyright (c) 2026 carlineng)
+- **[STS2-KitLib](https://github.com/sts2-kitlib/STS2-KitLib)** (MIT License, Copyright (c) 2026 STS2-KitLib Contributors)
+
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full license texts. Unofficial community mod; not affiliated with Mega Crit Games.
