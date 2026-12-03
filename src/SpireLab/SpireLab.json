@@ -3,7 +3,7 @@
   "name": "Spire Lab",
   "author": "SpireLab Contributors",
   "description": "Disposable singleplayer combat sandbox, native card draft lab, loadout editor, opt-in pre-combat snapshots & counterfactual decision branching, and zero-dependency adapter mapping for any STS2 character mod.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "min_game_version": "0.114.0",
   "has_dll": true,
   "has_pck": false,

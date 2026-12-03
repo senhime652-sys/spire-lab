@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Runtime.Loader;
+using System.Text.Json.Nodes;
 using MegaCrit.Sts2.Core.Models;
 using SpireLab.Adapters;
 using SpireLab.Core;
@@ -17,6 +18,11 @@ internal static class P0ContractTests
         Run("Preset catalog refuses invalid names and preserves existing files", PresetCatalogProtectsExistingFiles);
         Run("Draft schedule builds regular, elite, and boss rounds in order", DraftScheduleContract);
         Run("Snapshots and counterfactual branching preserve originals and block lineage conflicts", SnapshotAndBranchContract);
+        Run("Snapshot store scans and loads per-run and legacy layouts", SnapshotLayouts);
+        Run("Snapshot deletion supports cascading and preserving branches", SnapshotDeletion);
+        Run("Run deletion removes current and legacy snapshots and cleans empty directories", SnapshotRunDeletion);
+        Run("Event history round-trips and defaults to empty for legacy snapshots", SnapshotEventHistory);
+        Run("Save-load sessions merge into one run identity and run group key", SnapshotSaveLoadMerge);
         Run("External JSON character adapter parses, maps presets, and degrades cleanly when mod absent", ExternalAdapterContract);
         Run("Exporter records combat results and exports Markdown and CSV summaries", ExportContract);
         Run("Encounter search matches title and model ID tokens", EncounterSearch);
@@ -24,7 +30,7 @@ internal static class P0ContractTests
         Run("Vanilla preset IDs match the installed STS2 assembly", VanillaIds);
         Run("Cthun reflection signatures and all built-in Cthun preset IDs match the installed binaries",
             () => CthunContracts(Path.GetFullPath(args[0]), Path.GetFullPath(args[1])));
-        System.Console.WriteLine("Passed all 12 SpireLab contracts.");
+        System.Console.WriteLine("Passed all 17 SpireLab contracts.");
     }
 
     private static void PresetCatalogRoundTrip()
@@ -187,6 +193,165 @@ internal static class P0ContractTests
             Equal("Upgrade", conflict.Conflicts[0].Kind);
         });
     }
+
+    private static void SnapshotLayouts()
+    {
+        WithPresetDirectory(directory =>
+        {
+            SpireLabRunSnapshot original = SnapshotFixture("new/original", "run:one", 5);
+            SpireLabRunSnapshot branch = SnapshotFixture("new_branch", original.RunId, 6) with
+            {
+                ParentSnapshotId = original.SnapshotId
+            };
+            SpireLabRunSnapshot legacy = SnapshotFixture("legacy_original", "legacy_run", 2);
+            SpireLabRunSnapshot legacyBranch = SnapshotFixture("legacy_branch", legacy.RunId, 3) with
+            {
+                ParentSnapshotId = legacy.SnapshotId
+            };
+
+            string path = SpireLabSnapshotStore.Save(directory, original);
+            string branchPath = SpireLabSnapshotStore.Save(directory, branch);
+            Equal(Path.Combine(directory, "runs", "run_one", "new_original.json"), path);
+            Equal(Path.Combine(directory, "runs", "run_one", "branches", "new_branch.json"), branchPath);
+            string legacyDir = Directory.CreateDirectory(Path.Combine(directory, "branches")).FullName;
+            File.WriteAllText(Path.Combine(directory, "different_name.json"), legacy.ToJson());
+            File.WriteAllText(Path.Combine(legacyDir, "legacy_branch.json"), legacyBranch.ToJson());
+            File.WriteAllText(Path.Combine(directory, "duplicate.json"), (original with
+            {
+                CapturedAtUtc = original.CapturedAtUtc.AddMinutes(-1)
+            }).ToJson());
+
+            IReadOnlyList<SpireLabSnapshotEntry> entries = SpireLabSnapshotStore.Scan(directory);
+            Equal("new_branch,new/original,legacy_branch,legacy_original",
+                string.Join(",", entries.Select(e => e.Snapshot.SnapshotId)));
+            Equal(path, entries[1].FilePath);
+            foreach (SpireLabRunSnapshot expected in new[] { original, branch, legacy, legacyBranch })
+            {
+                Equal(expected.ToJson(), SpireLabSnapshotStore.Load(expected.SnapshotId, directory).ToJson());
+            }
+            Equal(branch.ToJson(), SpireLabSnapshotStore.Load(branchPath).ToJson());
+        });
+    }
+
+    private static void SnapshotDeletion()
+    {
+        WithPresetDirectory(directory =>
+        {
+            SpireLabRunSnapshot root = SnapshotFixture("root", "run", 1);
+            SpireLabRunSnapshot child = SnapshotFixture("child", "run", 2) with { ParentSnapshotId = "root" };
+            SpireLabRunSnapshot grandchild = SnapshotFixture("grandchild", "run", 3) with { ParentSnapshotId = "child" };
+            SpireLabRunSnapshot separate = SnapshotFixture("separate", "other", 1);
+            string rootPath = SpireLabSnapshotStore.Save(directory, root);
+            string childPath = SpireLabSnapshotStore.Save(directory, child);
+            string grandchildPath = SpireLabSnapshotStore.Save(directory, grandchild);
+            string separatePath = SpireLabSnapshotStore.Save(directory, separate);
+
+            Equal(0, SpireLabSnapshotStore.DeleteSnapshot(directory, separatePath).FileCount);
+            Equal(1, SpireLabSnapshotStore.DeleteSnapshot(directory, "root", deleteChildBranches: false).FileCount);
+            Equal(false, File.Exists(rootPath));
+            Equal(true, File.Exists(childPath));
+            Equal(true, File.Exists(grandchildPath));
+            Equal("root", SpireLabSnapshotStore.Load("child", directory).ParentSnapshotId!);
+
+            SpireLabSnapshotStore.Save(directory, root);
+            string legacyDir = Directory.CreateDirectory(Path.Combine(directory, "branches")).FullName;
+            string duplicate = Path.Combine(legacyDir, "old-grandchild.json");
+            File.WriteAllText(duplicate, grandchild.ToJson());
+            SpireLabSnapshotDeletion deleted = SpireLabSnapshotStore.DeleteSnapshot(directory, "root", deleteChildBranches: true);
+            Equal(4, deleted.FileCount);
+            Equal("child,grandchild,root", string.Join(",", deleted.SnapshotIds.Order(StringComparer.Ordinal)));
+            Equal(false, File.Exists(duplicate));
+            Equal(true, File.Exists(separatePath));
+            Equal("separate", SpireLabSnapshotStore.Scan(directory).Single().Snapshot.SnapshotId);
+        });
+    }
+
+    private static void SnapshotRunDeletion()
+    {
+        WithPresetDirectory(directory =>
+        {
+            const string runId = "run_to_delete";
+            SpireLabSnapshotStore.Save(directory, SnapshotFixture("original", runId, 1));
+            SpireLabSnapshotStore.Save(directory, SnapshotFixture("branch", runId, 2) with { ParentSnapshotId = "original" });
+            File.WriteAllText(Path.Combine(directory, "legacy.json"), SnapshotFixture("legacy", runId, 3).ToJson());
+            string legacyDir = Directory.CreateDirectory(Path.Combine(directory, "branches")).FullName;
+            File.WriteAllText(Path.Combine(legacyDir, "legacy_branch.json"), (SnapshotFixture("legacy_branch", runId, 4) with
+            {
+                ParentSnapshotId = "legacy"
+            }).ToJson());
+            string separate = SpireLabSnapshotStore.Save(directory, SnapshotFixture("separate", "other", 1));
+
+            Equal(4, SpireLabSnapshotStore.DeleteRun(directory, runId).FileCount);
+            Equal(false, Directory.Exists(Path.Combine(directory, "runs", runId)));
+            Equal(false, Directory.Exists(legacyDir));
+            Equal(false, File.Exists(Path.Combine(directory, "legacy.json")));
+            Equal(true, File.Exists(separate));
+            Equal("other", SpireLabSnapshotStore.Scan(directory).Single().Snapshot.RunId);
+        });
+    }
+
+    private static void SnapshotEventHistory()
+    {
+        SpireLabRunSnapshot snapshot = SnapshotFixture("after_event", "run", 9) with
+        {
+            EventHistory =
+            [
+                new SpireLabEventDecisionNode
+                {
+                    EventNodeId = "f8_e1",
+                    EventId = "EVENT.MIRROR",
+                    EventTitle = "镜子",
+                    Floor = 8,
+                    ActIndex = 1,
+                    DecisionSequence = 2,
+                    Options =
+                    [
+                        new SpireLabEventOptionRecord("mirror.copy", "复制", "失去 7 HP", false, null),
+                        new SpireLabEventOptionRecord("mirror.relic", "拿走遗物", "获得遗物", true, "RELIC.BURNING_BLOOD")
+                    ],
+                    ChosenIndex = 0,
+                    OutcomeSummary = "HP -7"
+                }
+            ]
+        };
+
+        string json = snapshot.ToJson();
+        Equal(json, SpireLabRunSnapshot.Parse(json).ToJson());
+        JsonObject legacy = JsonNode.Parse(json)!.AsObject();
+        Equal(true, legacy.Remove("event_history"));
+        Equal(0, SpireLabRunSnapshot.Parse(legacy.ToJsonString()).EventHistory.Count);
+    }
+
+    private static void SnapshotSaveLoadMerge()
+    {
+        // Same seed + start time across S/L produces the exact same RunId.
+        string idA = SpireLabRunRecording.ComputeRunId("1jmmjt44y68l", 1764760000L, "IRONCLAD", 10);
+        string idB = SpireLabRunRecording.ComputeRunId("1JMMJT44Y68L", 1764760000L, "IRONCLAD", 10);
+        string idDifferentRun = SpireLabRunRecording.ComputeRunId("1JMMJT44Y68L", 1764769999L, "IRONCLAD", 10);
+        Equal(idA, idB);
+        Equal(false, idA == idDifferentRun);
+
+        // Legacy snapshots from different S/L RunIds sharing seed + character + ascension group together.
+        SpireLabLoadoutPreset seeded = SpireLabLoadoutPreset.Load("vanilla_basic") with { Seed = "1JMMJT44Y68L", Ascension = 5 };
+        SpireLabRunSnapshot sl1 = SnapshotFixture("s1", "20261203_130315_aaa111", 10) with { Preset = seeded };
+        SpireLabRunSnapshot sl2 = SnapshotFixture("s2", "20261203_131520_bbb222", 14) with { Preset = seeded with { Seed = "1jmmjt44y68l" } };
+        SpireLabRunSnapshot otherSeed = SnapshotFixture("s3", "20261203_132000_ccc333", 14) with { Preset = seeded with { Seed = "OTHERSEED999" } };
+        SpireLabRunSnapshot noSeedA = SnapshotFixture("s4", "run_noseed_a", 5) with { Preset = seeded with { Seed = null } };
+        SpireLabRunSnapshot noSeedB = SnapshotFixture("s5", "run_noseed_b", 5) with { Preset = seeded with { Seed = null } };
+
+        Equal(SpireLabSnapshotStore.RunGroupKey(sl1), SpireLabSnapshotStore.RunGroupKey(sl2));
+        Equal(false, SpireLabSnapshotStore.RunGroupKey(sl1) == SpireLabSnapshotStore.RunGroupKey(otherSeed));
+        Equal(false, SpireLabSnapshotStore.RunGroupKey(noSeedA) == SpireLabSnapshotStore.RunGroupKey(noSeedB));
+    }
+
+    private static SpireLabRunSnapshot SnapshotFixture(string id, string runId, int floor) => new()
+    {
+        SnapshotId = id,
+        RunId = runId,
+        Floor = floor,
+        CapturedAtUtc = DateTimeOffset.UnixEpoch.AddMinutes(floor),
+        Preset = SpireLabLoadoutPreset.Load("vanilla_basic")
+    };
 
     private static void ExternalAdapterContract()
     {

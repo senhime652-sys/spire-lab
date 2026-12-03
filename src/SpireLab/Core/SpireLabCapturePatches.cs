@@ -5,9 +5,12 @@ using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Events;
 using MegaCrit.Sts2.Core.Helpers;
+using MegaCrit.Sts2.Core.Localization;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Rewards;
@@ -101,6 +104,7 @@ internal static class SpireLabCaptureRuntime
                 RunRngCounters = runState.Rng.ToSerializable(),
                 PlayerRngCounters = player.PlayerRng.ToSerializable(),
                 RewardHistory = [.. tracker.Rewards],
+                EventHistory = [.. tracker.Events],
                 CardLineage = [.. tracker.Lineage]
             };
 
@@ -203,6 +207,7 @@ internal static class CaptureCardRewardSelectPatch
                 RewardNodeId = $"f{state.Floor}_r{tracker.NextRewardSeq++}",
                 Floor = state.Floor,
                 ActIndex = state.ActIndex,
+                DecisionSequence = tracker.NextDecisionSequence++,
                 Options = state.OfferedCards
                     .Select(c => new SpireLabRewardOption(c.Id.ToString(), c.CurrentUpgradeLevel))
                     .ToList(),
@@ -238,12 +243,176 @@ internal static class CaptureCardRewardSkippedPatch
             RewardNodeId = $"f{runState.TotalFloor}_r{tracker.NextRewardSeq++}",
             Floor = runState.TotalFloor,
             ActIndex = runState.CurrentActIndex,
+            DecisionSequence = tracker.NextDecisionSequence++,
             Options = offered
                 .Select(c => new SpireLabRewardOption(c.Id.ToString(), c.CurrentUpgradeLevel))
                 .ToList(),
             PickedIndex = -1,
             PickedInstanceUid = null
         });
+    }
+}
+
+[HarmonyPatch(typeof(EventSynchronizer), "ChooseOptionForEvent", [typeof(Player), typeof(int)])]
+internal static class CaptureEventDecisionPatch
+{
+    private sealed record CardState(string Title, int UpgradeLevel);
+    private sealed record InventoryItem(ModelId Id, string Title);
+
+    private sealed record PlayerState(
+        int Hp, int MaxHp, int Gold, Dictionary<string, CardState> Deck, InventoryItem[] Relics, InventoryItem[] Potions)
+    {
+        internal static PlayerState Capture(Player player) => new(
+            player.Creature.CurrentHp,
+            player.Creature.MaxHp,
+            player.Gold,
+            player.Deck.Cards.ToDictionary(
+                SpireLabRunRecording.GetOrAssignCardUid,
+                card => new CardState(SafeText(() => card.TitleLocString, card.Id.Entry), card.CurrentUpgradeLevel)),
+            player.Relics.Select(r => new InventoryItem(r.Id, SafeText(() => r.Title, r.Id.Entry))).ToArray(),
+            player.Potions.Select(p => new InventoryItem(p.Id, SafeText(() => p.Title, p.Id.Entry))).ToArray());
+    }
+
+    private sealed record Selection(
+        Player Player, SpireLabRunTracker Tracker, SpireLabEventDecisionNode Decision, PlayerState Before, int TaskIndex);
+
+    private static void Prefix(EventSynchronizer __instance, Player player, int optionIndex,
+        List<Task> ____pendingOptionTasks, out Selection? __state)
+    {
+        __state = null;
+        try
+        {
+            if (player.RunState is not RunState runState || !SpireLabRunRecording.IsRecordingActive(runState)
+                || !LocalContext.IsMe(player))
+            {
+                return;
+            }
+
+            EventModel eventForPlayer = __instance.GetEventForPlayer(player);
+            if (eventForPlayer is AncientEventModel)
+            {
+                return;
+            }
+            IReadOnlyList<EventOption> options = eventForPlayer.CurrentOptions;
+            if (eventForPlayer.IsFinished || optionIndex < 0 || optionIndex >= options.Count
+                || options[optionIndex].IsProceed || options[optionIndex].IsLocked)
+            {
+                return;
+            }
+
+            PlayerState before = PlayerState.Capture(player);
+            SpireLabRunTracker tracker = SpireLabRunRecording.GetOrCreateTracker(runState);
+            var decision = new SpireLabEventDecisionNode
+            {
+                EventNodeId = $"f{runState.TotalFloor}_e{tracker.NextEventSeq++}",
+                Floor = runState.TotalFloor,
+                ActIndex = runState.CurrentActIndex,
+                DecisionSequence = tracker.NextDecisionSequence++,
+                EventId = eventForPlayer.Id.ToString(),
+                EventTitle = SafeText(() => eventForPlayer.Title, eventForPlayer.Id.Entry),
+                Options = options.Select(option => new SpireLabEventOptionRecord(
+                    option.TextKey,
+                    SafeText(() => option.Title, option.TextKey),
+                    SafeText(() => option.Description, option.TextKey),
+                    option.IsLocked,
+                    option.Relic?.Id.ToString())).ToList(),
+                ChosenIndex = optionIndex
+            };
+            __state = new Selection(player, tracker, decision, before, ____pendingOptionTasks.Count);
+        }
+        catch (Exception error)
+        {
+            Log.Error($"[SpireLab] Failed to capture event options: {error}");
+        }
+    }
+
+    private static void Postfix(List<Task> ____pendingOptionTasks, Selection? __state)
+    {
+        if (__state != null && __state.TaskIndex < ____pendingOptionTasks.Count)
+        {
+            // The event synchronizer waits for this task before leaving the room.
+            ____pendingOptionTasks[__state.TaskIndex] = RecordOutcome(____pendingOptionTasks[__state.TaskIndex], __state);
+        }
+    }
+
+    private static async Task RecordOutcome(Task optionTask, Selection selection)
+    {
+        await optionTask;
+        try
+        {
+            PlayerState after = PlayerState.Capture(selection.Player);
+            selection.Tracker.Events.Add(selection.Decision with { OutcomeSummary = Summarize(selection.Before, after) });
+        }
+        catch (Exception error)
+        {
+            selection.Tracker.Events.Add(selection.Decision);
+            Log.Error($"[SpireLab] Failed to summarize event outcome: {error}");
+        }
+    }
+
+    private static string SafeText(Func<LocString> getText, string fallback)
+    {
+        LocString? text = null;
+        try
+        {
+            text = getText();
+            return text.GetFormattedText();
+        }
+        catch (Exception)
+        {
+            try
+            {
+                return text?.GetRawText() ?? fallback;
+            }
+            catch (Exception)
+            {
+                return fallback;
+            }
+        }
+    }
+
+    private static string? Summarize(PlayerState before, PlayerState after)
+    {
+        var parts = new List<string>();
+        AddDelta("HP", after.Hp - before.Hp);
+        AddDelta(Text("最大 HP", "Max HP"), after.MaxHp - before.MaxHp);
+        AddDelta(Text("金币", "Gold"), after.Gold - before.Gold);
+        AddNames(Text("获得牌", "Cards gained"), after.Deck.Keys.Except(before.Deck.Keys).Select(uid => after.Deck[uid].Title));
+        AddNames(Text("移除牌", "Cards removed"), before.Deck.Keys.Except(after.Deck.Keys).Select(uid => before.Deck[uid].Title));
+        AddNames(Text("升级牌", "Cards upgraded"), after.Deck.Keys.Intersect(before.Deck.Keys)
+            .Where(uid => after.Deck[uid].UpgradeLevel > before.Deck[uid].UpgradeLevel).Select(uid => after.Deck[uid].Title));
+        AddInventoryChanges(before.Relics, after.Relics, Text("获得遗物", "Relics gained"), Text("失去遗物", "Relics lost"));
+        AddInventoryChanges(before.Potions, after.Potions, Text("获得药水", "Potions gained"), Text("失去药水", "Potions lost"));
+        return parts.Count > 0 ? string.Join(" · ", parts) : null;
+
+        void AddDelta(string label, int delta)
+        {
+            if (delta != 0)
+            {
+                parts.Add($"{label} {delta:+0;-0}");
+            }
+        }
+
+        void AddNames(string label, IEnumerable<string> names)
+        {
+            string items = string.Join(", ", names.GroupBy(name => name)
+                .Select(group => group.Count() > 1 ? $"{group.Key} ×{group.Count()}" : group.Key));
+            if (items.Length > 0)
+            {
+                parts.Add($"{label}: {items}");
+            }
+        }
+
+        void AddInventoryChanges(InventoryItem[] oldItems, InventoryItem[] newItems, string gained, string lost)
+        {
+            AddNames(gained, ExtraItems(newItems, oldItems));
+            AddNames(lost, ExtraItems(oldItems, newItems));
+        }
+
+        static IEnumerable<string> ExtraItems(InventoryItem[] items, InventoryItem[] other) => items
+            .GroupBy(item => item.Id)
+            .SelectMany(group => group.Skip(other.Count(item => item.Id == group.Key)))
+            .Select(item => item.Title);
     }
 }
 

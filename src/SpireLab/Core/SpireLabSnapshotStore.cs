@@ -1,6 +1,8 @@
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Runs;
@@ -64,9 +66,26 @@ internal sealed record SpireLabRewardNode
     public required string RewardNodeId { get; init; }
     public int Floor { get; init; }
     public int ActIndex { get; init; }
+    public int? DecisionSequence { get; init; }
     public required List<SpireLabRewardOption> Options { get; init; }
     public int PickedIndex { get; init; } = -1;
     public string? PickedInstanceUid { get; init; }
+}
+
+internal sealed record SpireLabEventOptionRecord(
+    string TextKey, string Title, string Description, bool IsLocked, string? RelicId);
+
+internal sealed record SpireLabEventDecisionNode
+{
+    public required string EventNodeId { get; init; }
+    public int Floor { get; init; }
+    public int ActIndex { get; init; }
+    public int? DecisionSequence { get; init; }
+    public required string EventId { get; init; }
+    public required string EventTitle { get; init; }
+    public List<SpireLabEventOptionRecord> Options { get; init; } = [];
+    public int ChosenIndex { get; init; }
+    public string? OutcomeSummary { get; init; }
 }
 
 internal sealed record SpireLabCardEvent
@@ -90,6 +109,7 @@ internal sealed record SpireLabRunSnapshot
     public required string SnapshotId { get; init; }
     public string? ParentSnapshotId { get; init; }
     public string? BranchLabel { get; init; }
+    internal bool IsBranch => !string.IsNullOrEmpty(ParentSnapshotId) || !string.IsNullOrEmpty(BranchLabel);
     public required string RunId { get; init; }
     public DateTimeOffset CapturedAtUtc { get; init; }
     public int ActIndex { get; init; }
@@ -100,6 +120,7 @@ internal sealed record SpireLabRunSnapshot
     public SerializableRunRngSet? RunRngCounters { get; init; }
     public SerializablePlayerRngSet? PlayerRngCounters { get; init; }
     public List<SpireLabRewardNode> RewardHistory { get; init; } = [];
+    public List<SpireLabEventDecisionNode> EventHistory { get; init; } = [];
     public List<SpireLabCardEvent> CardLineage { get; init; } = [];
 
     internal string ToJson() => JsonSerializer.Serialize(this, JsonOptions);
@@ -120,6 +141,8 @@ internal sealed record SpireLabRunSnapshot
 }
 
 internal sealed record SpireLabSnapshotEntry(string FilePath, SpireLabRunSnapshot Snapshot);
+
+internal sealed record SpireLabSnapshotDeletion(int FileCount, IReadOnlyList<string> SnapshotIds);
 
 internal sealed record SpireLabBranchResult(
     bool Success,
@@ -268,10 +291,12 @@ internal static class SpireLabSnapshotStore
 
     internal static string Save(string baseDirectory, SpireLabRunSnapshot snapshot, bool isBranch = false)
     {
-        string targetDir = isBranch ? Path.Combine(baseDirectory, "branches") : baseDirectory;
+        string root = Path.GetFullPath(baseDirectory);
+        string runDir = Path.Combine(root, "runs", SanitizeFileName(snapshot.RunId));
+        string targetDir = isBranch || snapshot.IsBranch ? Path.Combine(runDir, "branches") : runDir;
+        string path = Path.Combine(targetDir, SanitizeFileName(snapshot.SnapshotId) + ".json");
+        EnsureSafePath(root, path);
         Directory.CreateDirectory(targetDir);
-        string safeId = SanitizeFileName(snapshot.SnapshotId);
-        string path = Path.Combine(targetDir, safeId + ".json");
         string pending = Path.Combine(targetDir, Guid.NewGuid().ToString("N") + ".tmp");
         try
         {
@@ -288,16 +313,12 @@ internal static class SpireLabSnapshotStore
         return path;
     }
 
-    internal static IReadOnlyList<SpireLabSnapshotEntry> Scan(string baseDirectory)
-    {
-        var entries = new List<SpireLabSnapshotEntry>();
-        ScanDir(baseDirectory, entries);
-        ScanDir(Path.Combine(baseDirectory, "branches"), entries);
-        return entries
+    internal static IReadOnlyList<SpireLabSnapshotEntry> Scan(string baseDirectory) =>
+        ScanFiles(Path.GetFullPath(baseDirectory))
             .OrderByDescending(e => e.Snapshot.CapturedAtUtc)
             .ThenByDescending(e => e.Snapshot.Floor)
+            .DistinctBy(e => e.Snapshot.SnapshotId, StringComparer.Ordinal)
             .ToList();
-    }
 
     internal static SpireLabRunSnapshot Load(string idOrPath, string? baseDirectory = null)
     {
@@ -305,71 +326,317 @@ internal static class SpireLabSnapshotStore
         {
             return SpireLabRunSnapshot.Parse(File.ReadAllText(idOrPath));
         }
-        string dir = baseDirectory ?? DefaultDirectory;
-        string safe = SanitizeFileName(idOrPath);
-        string direct = Path.Combine(dir, safe + ".json");
-        if (File.Exists(direct))
-        {
-            return SpireLabRunSnapshot.Parse(File.ReadAllText(direct));
-        }
-        string branch = Path.Combine(dir, "branches", safe + ".json");
-        if (File.Exists(branch))
-        {
-            return SpireLabRunSnapshot.Parse(File.ReadAllText(branch));
-        }
-        throw new FileNotFoundException($"Snapshot '{idOrPath}' was not found.");
+        return Scan(baseDirectory ?? DefaultDirectory)
+            .FirstOrDefault(e => e.Snapshot.SnapshotId == idOrPath)?.Snapshot
+            ?? throw new FileNotFoundException($"Snapshot '{idOrPath}' was not found.");
     }
 
-    private static void ScanDir(string dir, List<SpireLabSnapshotEntry> output)
+    internal static SpireLabSnapshotDeletion DeleteSnapshot(
+        string baseDirectory, string snapshotId, bool deleteChildBranches = true)
     {
-        if (!Directory.Exists(dir))
+        string root = Path.GetFullPath(baseDirectory);
+        List<SpireLabSnapshotEntry> files = ScanFiles(root);
+        if (!files.Any(e => e.Snapshot.SnapshotId == snapshotId))
         {
-            return;
+            return new SpireLabSnapshotDeletion(0, []);
         }
-        foreach (string file in Directory.EnumerateFiles(dir, "*.json"))
+
+        HashSet<string> ids = deleteChildBranches
+            ? DescendantIds(files, snapshotId)
+            : new HashSet<string>(StringComparer.Ordinal);
+        ids.Add(snapshotId);
+        return DeleteFiles(root, files.Where(e => ids.Contains(e.Snapshot.SnapshotId)));
+    }
+
+    internal static HashSet<string> DescendantIds(IEnumerable<SpireLabSnapshotEntry> files, string snapshotId)
+    {
+        var byParent = files.Where(e => !string.IsNullOrEmpty(e.Snapshot.ParentSnapshotId))
+            .ToLookup(e => e.Snapshot.ParentSnapshotId!, e => e.Snapshot.SnapshotId, StringComparer.Ordinal);
+        var visited = new HashSet<string>(StringComparer.Ordinal) { snapshotId };
+        var pending = new Queue<string>();
+        pending.Enqueue(snapshotId);
+        while (pending.TryDequeue(out string? parent))
         {
-            try
+            foreach (string child in byParent[parent])
             {
-                output.Add(new SpireLabSnapshotEntry(file, SpireLabRunSnapshot.Parse(File.ReadAllText(file))));
+                if (visited.Add(child))
+                {
+                    pending.Enqueue(child);
+                }
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        }
+        visited.Remove(snapshotId);
+        return visited;
+    }
+
+    internal static SpireLabSnapshotDeletion DeleteRun(string baseDirectory, string runId)
+    {
+        string root = Path.GetFullPath(baseDirectory);
+        SpireLabSnapshotDeletion result = DeleteFiles(root, ScanFiles(root).Where(e => e.Snapshot.RunId == runId));
+        CleanEmptyParents(root, Path.Combine(root, "runs", SanitizeFileName(runId), "branches"));
+        return result;
+    }
+
+    private static SpireLabSnapshotDeletion DeleteFiles(string root, IEnumerable<SpireLabSnapshotEntry> files)
+    {
+        var deletedIds = new HashSet<string>(StringComparer.Ordinal);
+        var directories = new HashSet<string>(StringComparer.Ordinal);
+        int count = 0;
+        foreach (SpireLabSnapshotEntry entry in files)
+        {
+            EnsureSafePath(root, entry.FilePath);
+            if (File.Exists(entry.FilePath))
             {
-                // Ignore corrupt snapshot files.
+                File.Delete(entry.FilePath);
+                count++;
+                deletedIds.Add(entry.Snapshot.SnapshotId);
+                directories.Add(Path.GetDirectoryName(entry.FilePath)!);
+            }
+        }
+
+        foreach (string directory in directories)
+        {
+            CleanEmptyParents(root, directory);
+        }
+        return new SpireLabSnapshotDeletion(count, deletedIds.ToList());
+    }
+
+    private static void CleanEmptyParents(string root, string directory)
+    {
+        for (string? path = directory; path != null && IsSafePath(root, path); path = Path.GetDirectoryName(path))
+        {
+            if (Directory.Exists(path) && !Directory.EnumerateFileSystemEntries(path).Any())
+            {
+                Directory.Delete(path);
             }
         }
     }
 
-    private static string SanitizeFileName(string name)
+    private static List<SpireLabSnapshotEntry> ScanFiles(string root)
+    {
+        var entries = new List<SpireLabSnapshotEntry>();
+        string runs = Path.Combine(root, "runs");
+        if (Directory.Exists(runs) && IsSafePath(root, runs))
+        {
+            foreach (string run in Directory.EnumerateDirectories(runs).Order(StringComparer.Ordinal))
+            {
+                ScanDir(run);
+                ScanDir(Path.Combine(run, "branches"));
+            }
+        }
+        ScanDir(root);
+        ScanDir(Path.Combine(root, "branches"));
+        return entries;
+
+        void ScanDir(string dir)
+        {
+            if (!Directory.Exists(dir) || (dir != root && !IsSafePath(root, dir)))
+            {
+                return;
+            }
+            foreach (string file in Directory.EnumerateFiles(dir, "*.json").Order(StringComparer.Ordinal))
+            {
+                try
+                {
+                    if (IsSafePath(root, file))
+                    {
+                        entries.Add(new SpireLabSnapshotEntry(file, SpireLabRunSnapshot.Parse(File.ReadAllText(file))));
+                    }
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+                {
+                    // Ignore unreadable or corrupt snapshot files.
+                }
+            }
+        }
+    }
+
+    private static void EnsureSafePath(string root, string path)
+    {
+        if (!IsSafePath(root, path))
+        {
+            throw new IOException($"Snapshot path is outside the storage directory or uses a link: '{path}'.");
+        }
+    }
+
+    private static bool IsSafePath(string root, string path)
+    {
+        string relative = Path.GetRelativePath(root, path);
+        if (relative is "." or ".." || Path.IsPathRooted(relative)
+            || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        string current = root;
+        if (IsLink(current))
+        {
+            return false;
+        }
+        foreach (string component in relative.Split(Path.DirectorySeparatorChar))
+        {
+            current = Path.Combine(current, component);
+            if (IsLink(current))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static bool IsLink(string path)
+    {
+        try
+        {
+            return File.GetAttributes(path).HasFlag(FileAttributes.ReparsePoint);
+        }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return false;
+        }
+    }
+
+    internal static string RunGroupKey(SpireLabRunSnapshot snapshot)
+    {
+        if (!string.IsNullOrWhiteSpace(snapshot.Preset.Seed))
+        {
+            string seed = snapshot.Preset.Seed.Trim().ToUpperInvariant();
+            string character = SpireLabLoadoutPreset.ParseId(snapshot.Preset.CharacterId, "CHARACTER").ToString();
+            return $"seed:{seed}|{character}|A{snapshot.Preset.Ascension}";
+        }
+        return $"run:{snapshot.RunId}";
+    }
+
+    internal static string SanitizeFileName(string name)
     {
         char[] invalid = Path.GetInvalidFileNameChars();
         char[] chars = name.Trim().Select(ch =>
             ch is '/' or '\\' or ':' or '*' or '?' or '"' or '<' or '>' or '|' || Array.IndexOf(invalid, ch) >= 0
                 ? '_'
                 : ch).ToArray();
-        return chars.Length > 0 ? new string(chars) : "snapshot";
+        string safe = new string(chars).TrimEnd('.', ' ');
+        return safe.Length > 0 ? safe : "snapshot";
     }
 }
 
 internal sealed class SpireLabRunTracker
 {
-    internal string RunId { get; } = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss") + "_" + Guid.NewGuid().ToString("N")[..6];
+    internal string RunId { get; init; } = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss") + "_" + Guid.NewGuid().ToString("N")[..6];
     internal bool IsRecording { get; set; }
     internal int CapturedCount { get; set; }
     internal List<SpireLabRewardNode> Rewards { get; } = [];
+    internal List<SpireLabEventDecisionNode> Events { get; } = [];
     internal List<SpireLabCardEvent> Lineage { get; } = [];
     internal int NextRewardSeq { get; set; } = 1;
+    internal int NextEventSeq { get; set; } = 1;
+    internal int NextDecisionSequence { get; set; } = 1;
 }
 
 internal static class SpireLabRunRecording
 {
     private static readonly ConditionalWeakTable<RunState, SpireLabRunTracker> RunTrackers = new();
     private static readonly ConditionalWeakTable<CardModel, string> CardUids = new();
+    private static readonly FieldInfo? RunStartTimeField =
+        typeof(RunManager).GetField("_startTime", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    internal static string ComputeRunId(string? seed, long startTimeUnixSeconds, string? characterEntry, int ascension)
+    {
+        string? normalizedSeed = string.IsNullOrWhiteSpace(seed) ? null : seed.Trim().ToUpperInvariant();
+        if (startTimeUnixSeconds > 0 && normalizedSeed != null)
+        {
+            string stamp = DateTimeOffset.FromUnixTimeSeconds(startTimeUnixSeconds).ToString("yyyyMMdd_HHmmss");
+            return SpireLabSnapshotStore.SanitizeFileName($"{stamp}_{normalizedSeed}");
+        }
+        if (normalizedSeed != null)
+        {
+            string character = string.IsNullOrWhiteSpace(characterEntry) ? "RUN" : characterEntry.Trim().ToUpperInvariant();
+            return SpireLabSnapshotStore.SanitizeFileName($"seed_{normalizedSeed}_{character}_a{ascension}");
+        }
+        return DateTime.UtcNow.ToString("yyyyMMdd_HHmmss") + "_" + Guid.NewGuid().ToString("N")[..6];
+    }
 
     internal static SpireLabRunTracker GetOrCreateTracker(RunState runState) =>
-        RunTrackers.GetValue(runState, _ => new SpireLabRunTracker
+        RunTrackers.GetValue(runState, CreateTracker);
+
+    private static SpireLabRunTracker CreateTracker(RunState runState)
+    {
+        bool isLab = SpireLabRunRegistry.IsLab(runState);
+        long startTime = 0;
+        try
         {
-            IsRecording = !SpireLabRunRegistry.IsLab(runState) && SpireLabSettings.Current.DefaultRecordNormalRuns
-        });
+            if (RunStartTimeField != null && RunManager.Instance != null && RunStartTimeField.GetValue(RunManager.Instance) is long value)
+            {
+                startTime = value;
+            }
+        }
+        catch (Exception)
+        {
+            startTime = 0;
+        }
+
+        Player? player = LocalContext.GetMe(runState) ?? runState.Players.FirstOrDefault();
+        string runId = ComputeRunId(
+            runState.Rng?.StringSeed,
+            startTime,
+            player?.Character.Id.Entry,
+            runState.AscensionLevel);
+
+        var tracker = new SpireLabRunTracker
+        {
+            RunId = runId,
+            IsRecording = !isLab && SpireLabSettings.Current.DefaultRecordNormalRuns
+        };
+
+        if (!isLab && runState.TotalFloor > 0 && player != null)
+        {
+            TryHydrateTrackerFromDisk(tracker, runState, player);
+        }
+        return tracker;
+    }
+
+    private static void TryHydrateTrackerFromDisk(SpireLabRunTracker tracker, RunState runState, Player player)
+    {
+        try
+        {
+            string? seed = runState.Rng?.StringSeed?.Trim();
+            string charId = player.Character.Id.ToString();
+            int floor = runState.TotalFloor;
+            SpireLabRunSnapshot? prior = SpireLabSnapshotStore.Scan(SpireLabSnapshotStore.DefaultDirectory)
+                .Select(entry => entry.Snapshot)
+                .Where(snap => !snap.IsBranch && snap.Floor <= floor && (
+                    snap.RunId.Equals(tracker.RunId, StringComparison.Ordinal) ||
+                    (!string.IsNullOrWhiteSpace(seed)
+                        && string.Equals(snap.Preset.Seed?.Trim(), seed, StringComparison.OrdinalIgnoreCase)
+                        && SpireLabLoadoutPreset.ParseId(snap.Preset.CharacterId, "CHARACTER").ToString() == charId
+                        && snap.Preset.Ascension == runState.AscensionLevel)))
+                .OrderByDescending(snap => snap.Floor)
+                .ThenByDescending(snap => snap.RewardHistory.Count + snap.EventHistory.Count)
+                .ThenByDescending(snap => snap.CapturedAtUtc)
+                .FirstOrDefault();
+
+            if (prior == null)
+            {
+                return;
+            }
+
+            tracker.Rewards.AddRange(prior.RewardHistory);
+            tracker.Events.AddRange(prior.EventHistory);
+            tracker.Lineage.AddRange(prior.CardLineage);
+            tracker.NextRewardSeq = Math.Max(1, prior.RewardHistory.Count + 1);
+            tracker.NextEventSeq = Math.Max(1, prior.EventHistory.Count + 1);
+            int maxSeq = prior.RewardHistory.Select(r => r.DecisionSequence ?? 0)
+                .Concat(prior.EventHistory.Select(e => e.DecisionSequence ?? 0))
+                .DefaultIfEmpty(0)
+                .Max();
+            tracker.NextDecisionSequence = Math.Max(maxSeq + 1, prior.RewardHistory.Count + prior.EventHistory.Count + 1);
+            tracker.CapturedCount = SpireLabSnapshotStore.Scan(SpireLabSnapshotStore.DefaultDirectory)
+                .Count(entry => !entry.Snapshot.IsBranch && entry.Snapshot.RunId == tracker.RunId);
+        }
+        catch (Exception)
+        {
+            // Never block normal run loading if prior snapshots cannot be read.
+        }
+    }
 
     internal static bool IsRecordingActive(RunState? runState) =>
         runState != null && !SpireLabRunRegistry.IsLab(runState) && GetOrCreateTracker(runState).IsRecording;
