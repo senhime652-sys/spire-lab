@@ -41,7 +41,8 @@ internal static class P0ContractTests
             CardCatalogContracts);
         Run("Combat cheats enforce strict non-Lab isolation, state toggles, Harmony targets, and console commands",
             CombatCheatsAndConsoleContracts);
-        System.Console.WriteLine("Passed all 19 SpireLab contracts.");
+        Run("Cached Godot font is revalidated, reloaded after disposal, and failed lookups are bounded", CachedFontSurvivesDisposal);
+        System.Console.WriteLine("Passed all 20 SpireLab contracts.");
     }
 
     private static void PresetCatalogRoundTrip()
@@ -825,6 +826,54 @@ internal static class P0ContractTests
             SpireLabCombatCheats.SetInvincible(prevInvincible);
             SpireLabCombatCheats.SetInfiniteEnergy(prevInfiniteEnergy);
         }
+    }
+
+    private sealed class FakeFont
+    {
+        public bool Disposed { get; set; }
+    }
+
+    private static void CachedFontSurvivesDisposal()
+    {
+        FakeFont? cache = null;
+        int failures = 0;
+        int loads = 0;
+        FakeFont? next = new();
+        Func<FakeFont?> load = () => { loads++; return next; };
+        Func<FakeFont, bool> valid = font => !font.Disposed;
+
+        FakeFont? first = SpireLabUi.ResolveCached(ref cache, ref failures, 3, valid, load);
+        Equal(true, first != null);
+        Equal(1, loads);
+        Equal(true, ReferenceEquals(first, SpireLabUi.ResolveCached(ref cache, ref failures, 3, valid, load)));
+        Equal(1, loads);
+
+        // Simulate AssetCache.UnloadMissedCacheAssets freeing the cached font: it must be reloaded, not returned.
+        first!.Disposed = true;
+        FakeFont replacement = new();
+        next = replacement;
+        FakeFont? second = SpireLabUi.ResolveCached(ref cache, ref failures, 3, valid, load);
+        Equal(true, ReferenceEquals(replacement, second));
+        Equal(2, loads);
+
+        // A disposed-object exception from validation is treated as invalid.
+        FakeFont? throwing = new();
+        int throwingFailures = 0;
+        next = new FakeFont();
+        FakeFont? recovered = SpireLabUi.ResolveCached(ref throwing, ref throwingFailures, 3,
+            _ => throw new ObjectDisposedException("Godot.FontVariation"), () => next);
+        Equal(true, recovered == null);
+
+        // Failed lookups stop after the bound so no nodes are created every call.
+        FakeFont? empty = null;
+        int emptyFailures = 0;
+        int emptyLoads = 0;
+        for (int i = 0; i < 10; i++)
+        {
+            Equal(true, SpireLabUi.ResolveCached<FakeFont>(ref empty, ref emptyFailures, 3, valid,
+                () => { emptyLoads++; return null; }) == null);
+        }
+        Equal(3, emptyLoads);
     }
 
     private static void Run(string name, Action action)

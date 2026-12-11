@@ -70,7 +70,8 @@ internal static class SpireLabCompletionScreen
             {
                 await game.ToSignal(game.GetTree().CreateTimer(0.1), SceneTreeTimer.SignalName.Timeout);
             }
-            if (container != null && IsSameRun(run))
+            container = NModalContainer.Instance;
+            if (container != null && GodotObject.IsInstanceValid(container) && IsSameRun(run))
             {
                 ShowModal(container, won);
             }

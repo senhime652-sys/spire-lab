@@ -803,30 +803,76 @@ internal static class SpireLabUi
     internal static readonly Color RowBorderColor = new("35505C");
     internal static readonly Color MutedText = new("9AA3AE");
     private static Font? _gameFont;
-    private static bool _fontLookupAttempted;
+    private static int _fontFailedLookups;
+    private const int MaxFontLookupFailures = 3;
 
     internal static string Text(string chinese, string english) => LocManager.Instance?.Language is "zhs" or "zht" ? chinese : english;
 
-    internal static Font? GameFont
+    /// <summary>
+    /// Returns a cached value while it is still valid; otherwise drops it and reloads. Godot may free cached
+    /// resources (e.g. AssetCache.UnloadMissedCacheAssets after a run ends), so a static reference must never be
+    /// trusted blindly. Failed lookups are retried a bounded number of times to avoid spawning nodes every call.
+    /// </summary>
+    internal static T? ResolveCached<T>(ref T? cache, ref int failedLookups, int maxFailures, Func<T, bool> isValid, Func<T?> load)
+        where T : class
     {
-        get
+        static bool Safe(Func<T, bool> check, T value)
         {
-            if (_fontLookupAttempted)
-            {
-                return _gameFont;
-            }
-            _fontLookupAttempted = true;
-            NGenericPopup? popup = null;
             try
             {
-                popup = NGenericPopup.Create();
-                _gameFont = popup?.GetNodeOrNull<MegaLabel>("VerticalPopup/YesButton/%Label")?.GetThemeFont("font");
+                return check(value);
             }
-            finally
+            catch (ObjectDisposedException)
             {
-                popup?.Free();
+                return false;
             }
-            return _gameFont;
+        }
+
+        if (cache != null)
+        {
+            if (Safe(isValid, cache))
+            {
+                return cache;
+            }
+            cache = null;
+            failedLookups = 0;
+        }
+        if (failedLookups >= maxFailures)
+        {
+            return null;
+        }
+        T? loaded = null;
+        try
+        {
+            loaded = load();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        if (loaded != null && Safe(isValid, loaded))
+        {
+            cache = loaded;
+            failedLookups = 0;
+            return cache;
+        }
+        failedLookups++;
+        return null;
+    }
+
+    internal static Font? GameFont =>
+        ResolveCached(ref _gameFont, ref _fontFailedLookups, MaxFontLookupFailures, GodotObject.IsInstanceValid, LoadGameFont);
+
+    private static Font? LoadGameFont()
+    {
+        NGenericPopup? popup = null;
+        try
+        {
+            popup = NGenericPopup.Create();
+            return popup?.GetNodeOrNull<MegaLabel>("VerticalPopup/YesButton/%Label")?.GetThemeFont("font");
+        }
+        finally
+        {
+            popup?.Free();
         }
     }
 
