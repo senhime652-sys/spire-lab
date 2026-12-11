@@ -1,6 +1,5 @@
 using Godot;
 using MegaCrit.Sts2.addons.mega_text;
-using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Saves.Runs;
@@ -30,6 +29,8 @@ internal sealed class SpireLabLoadoutEditor
     private int _gold;
     private CatalogTab _tab = CatalogTab.Cards;
     private bool _characterOnly = true;
+    private IReadOnlyList<LabCardPoolFilterOption> _cardPoolOptions = [];
+    private int _selectedCardPoolIndex;
 
     private ColorRect _root = null!;
     private LineEdit _search = null!;
@@ -42,6 +43,7 @@ internal sealed class SpireLabLoadoutEditor
     private Button _relicsTabBtn = null!;
     private Button _potionsTabBtn = null!;
     private Button _scopeBtn = null!;
+    private OptionButton _cardPoolChoice = null!;
 
     private List<CatalogItem> _visibleCatalog = [];
 
@@ -125,12 +127,28 @@ internal sealed class SpireLabLoadoutEditor
         _relicsTabBtn = Chip(Text("遗物", "Relics"), () => SwitchTab(CatalogTab.Relics), compact: true);
         _potionsTabBtn = Chip(Text("药水", "Potions"), () => SwitchTab(CatalogTab.Potions), compact: true);
         _scopeBtn = Chip("", ToggleScope, compact: true);
+        _cardPoolOptions = SpireLabCardCatalog.BuildFilterOptions(_character);
+        _selectedCardPoolIndex = 0;
+        _cardPoolChoice = Choice();
+        _cardPoolChoice.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        _cardPoolChoice.CustomMinimumSize = new Vector2(180, 38);
+        foreach (LabCardPoolFilterOption option in _cardPoolOptions)
+        {
+            _cardPoolChoice.AddItem(Text(option.LabelZh, option.LabelEn));
+        }
+        _cardPoolChoice.Select(_selectedCardPoolIndex);
+        _cardPoolChoice.ItemSelected += idx =>
+        {
+            _selectedCardPoolIndex = (int)idx;
+            RefreshCatalog();
+        };
         tabRow.AddChild(_cardsTabBtn);
         tabRow.AddChild(_relicsTabBtn);
         tabRow.AddChild(_potionsTabBtn);
         tabRow.AddChild(_scopeBtn);
+        tabRow.AddChild(_cardPoolChoice);
 
-        _search = Field(Text("搜索名称、稀有度或 ID（点击条目即添加）", "Search name, rarity, or ID (click item to add)"));
+        _search = Field(Text("搜索名称、角色/来源、稀有度或 ID（点击条目即添加）", "Search name, hero/pool, rarity, or ID (click item to add)"));
         _search.TextChanged += _ => RefreshCatalog();
         left.AddChild(_search);
 
@@ -211,6 +229,8 @@ internal sealed class SpireLabLoadoutEditor
         _relicsTabBtn.Text = _tab == CatalogTab.Relics ? Text("● 遗物", "● Relics") : Text("遗物", "Relics");
         _potionsTabBtn.Text = _tab == CatalogTab.Potions ? Text("● 药水", "● Potions") : Text("药水", "Potions");
         _scopeBtn.Text = _characterOnly ? Text("范围: 角色专属", "Scope: Character") : Text("范围: 全部", "Scope: All");
+        _scopeBtn.Visible = _tab != CatalogTab.Cards;
+        _cardPoolChoice.Visible = _tab == CatalogTab.Cards;
     }
 
     private void RefreshCatalog()
@@ -236,24 +256,12 @@ internal sealed class SpireLabLoadoutEditor
 
     private IEnumerable<CatalogItem> BuildCardCatalog()
     {
-        IEnumerable<CardModel> pool = _characterOnly
-            ? _character.CardPool.AllCards.Concat(_character.StartingDeck)
-            : ModelDb.AllCards;
-        return pool
-            .DistinctBy(card => card.Id)
-            .OrderBy(card => RarityRank(card.Rarity))
-            .ThenBy(card => card.Title, StringComparer.CurrentCultureIgnoreCase)
-            .Select(card =>
-            {
-                string title = string.IsNullOrWhiteSpace(card.Title) ? card.Id.Entry : card.Title;
-                string rarity = RarityLabel(card.Rarity);
-                string type = CardTypeLabel(card.Type);
-                return new CatalogItem(
-                    card.Id,
-                    title,
-                    $"{title} {rarity} {type} {card.Rarity} {card.Type}",
-                    $"[{rarity}/{type}] {title}  ·  {card.Id.Entry}");
-            });
+        LabCardPoolFilterOption filter = _selectedCardPoolIndex >= 0 && _selectedCardPoolIndex < _cardPoolOptions.Count
+            ? _cardPoolOptions[_selectedCardPoolIndex]
+            : new LabCardPoolFilterOption(LabCardPoolFilterKind.All, "全部卡牌", "All Cards");
+
+        return SpireLabCardCatalog.BuildEntries(filter, _character)
+            .Select(entry => new CatalogItem(entry.Id, entry.Title, entry.SearchText, entry.DisplayText));
     }
 
     private IEnumerable<CatalogItem> BuildRelicCatalog()
@@ -509,35 +517,5 @@ internal sealed class SpireLabLoadoutEditor
     {
         Id = potion.Id,
         SlotIndex = potion.SlotIndex
-    };
-
-    private static int RarityRank(CardRarity rarity) => rarity switch
-    {
-        CardRarity.Basic => 0,
-        CardRarity.Common => 1,
-        CardRarity.Uncommon => 2,
-        CardRarity.Rare => 3,
-        CardRarity.Ancient => 4,
-        _ => 5
-    };
-
-    private static string RarityLabel(CardRarity rarity) => rarity switch
-    {
-        CardRarity.Basic => Text("基础", "Basic"),
-        CardRarity.Common => Text("普通", "Common"),
-        CardRarity.Uncommon => Text("罕见", "Uncommon"),
-        CardRarity.Rare => Text("稀有", "Rare"),
-        CardRarity.Ancient => Text("远古", "Ancient"),
-        _ => rarity.ToString()
-    };
-
-    private static string CardTypeLabel(CardType type) => type switch
-    {
-        CardType.Attack => Text("攻击", "Attack"),
-        CardType.Skill => Text("技能", "Skill"),
-        CardType.Power => Text("能力", "Power"),
-        CardType.Status => Text("状态", "Status"),
-        CardType.Curse => Text("诅咒", "Curse"),
-        _ => type.ToString()
     };
 }

@@ -1,8 +1,15 @@
 using System.Reflection;
 using System.Runtime.Loader;
 using System.Text.Json.Nodes;
+using MegaCrit.Sts2.Core.Commands;
+using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Models.CardPools;
+using MegaCrit.Sts2.Core.Models.Characters;
 using SpireLab.Adapters;
+using SpireLab.Console;
 using SpireLab.Core;
 using SpireLab.UI;
 
@@ -30,7 +37,11 @@ internal static class P0ContractTests
         Run("Vanilla preset IDs match the installed STS2 assembly", VanillaIds);
         Run("Cthun reflection signatures and all built-in Cthun preset IDs match the installed binaries",
             () => CthunContracts(Path.GetFullPath(args[0]), Path.GetFullPath(args[1])));
-        System.Console.WriteLine("Passed all 17 SpireLab contracts.");
+        Run("Card catalog exposes character, colorless, ancient, and shared pools while excluding deprecated cards",
+            CardCatalogContracts);
+        Run("Combat cheats enforce strict non-Lab isolation, state toggles, Harmony targets, and console commands",
+            CombatCheatsAndConsoleContracts);
+        System.Console.WriteLine("Passed all 19 SpireLab contracts.");
     }
 
     private static void PresetCatalogRoundTrip()
@@ -603,6 +614,210 @@ internal static class P0ContractTests
             SpireLabLoadoutPreset preset = SpireLabLoadoutPreset.Load(presetName);
             preset.ValidateValues();
             SpireLabContentEligibility.RequireEligible(preset, resolver);
+        }
+    }
+
+    private static bool _modelDbInitialized;
+
+    private static void EnsureModelDbInitialized()
+    {
+        if (_modelDbInitialized)
+        {
+            return;
+        }
+        Type modManagerType = typeof(MegaCrit.Sts2.Core.Modding.ModManager);
+        PropertyInfo stateProp = modManagerType.GetProperty("State", BindingFlags.Public | BindingFlags.Static)!;
+        if (stateProp.GetValue(null)?.ToString() == "None")
+        {
+            Type reflHelper = typeof(ModelDb).Assembly.GetType("MegaCrit.Sts2.Core.Helpers.ReflectionHelper", throwOnError: true)!;
+            reflHelper.GetField("_modTypes", BindingFlags.NonPublic | BindingFlags.Static)!.SetValue(null, Array.Empty<Type>());
+            stateProp.GetSetMethod(nonPublic: true)!.Invoke(null, [Enum.Parse(stateProp.PropertyType, "Initialized")]);
+        }
+        ModelDb.Init();
+        _modelDbInitialized = true;
+    }
+
+    private static void CardCatalogContracts()
+    {
+        EnsureModelDbInitialized();
+
+        CharacterModel ironclad = ModelDb.Character<Ironclad>();
+        CharacterModel silent = ModelDb.Character<Silent>();
+
+        IReadOnlyList<LabCardPoolFilterOption> options = SpireLabCardCatalog.BuildFilterOptions(ironclad);
+        Equal(LabCardPoolFilterKind.CurrentCharacter, options[0].Kind);
+        Equal(ironclad.Id, options[0].Character!.Id);
+        Equal(true, options.Any(o => o.Kind == LabCardPoolFilterKind.All));
+        Equal(true, options.Any(o => o.Kind == LabCardPoolFilterKind.Colorless));
+        Equal(true, options.Any(o => o.Kind == LabCardPoolFilterKind.Ancient));
+        Equal(true, options.Any(o => o.Kind == LabCardPoolFilterKind.SpecialShared));
+        Equal(ModelDb.AllCharacters.DistinctBy(c => c.Id).Count(),
+            options.Count(o => o.Kind == LabCardPoolFilterKind.SpecificCharacter));
+
+        IReadOnlyList<LabCardPoolFilterOption> noCharOptions = SpireLabCardCatalog.BuildFilterOptions(null);
+        Equal(false, noCharOptions.Any(o => o.Kind == LabCardPoolFilterKind.CurrentCharacter));
+        Equal(true, noCharOptions.Any(o => o.Kind == LabCardPoolFilterKind.All));
+
+        HashSet<ModelId> deprecatedIds = ModelDb.CardPool<DeprecatedCardPool>().AllCards.Select(c => c.Id).ToHashSet();
+        IReadOnlyList<CardModel> allCards = SpireLabCardCatalog.GetCardsForFilter(
+            options.Single(o => o.Kind == LabCardPoolFilterKind.All), ironclad);
+        Equal(true, allCards.Count > 100);
+        Equal(false, allCards.Any(c => deprecatedIds.Contains(c.Id)));
+
+        IReadOnlyList<CardModel> ironcladCards = SpireLabCardCatalog.GetCardsForFilter(
+            options.Single(o => o.Kind == LabCardPoolFilterKind.CurrentCharacter), ironclad);
+        Equal(true, ironcladCards.Any(c => c.Id == new ModelId("CARD", "STRIKE_IRONCLAD")));
+        Equal(true, ironcladCards.Any(c => c.Id == new ModelId("CARD", "BASH")));
+        Equal(false, ironcladCards.Any(c => c.Id == new ModelId("CARD", "NEUTRALIZE")));
+
+        IReadOnlyList<CardModel> silentCards = SpireLabCardCatalog.GetCardsForFilter(
+            options.Single(o => o.Kind == LabCardPoolFilterKind.SpecificCharacter && o.Character?.Id == silent.Id));
+        Equal(true, silentCards.Any(c => c.Id == new ModelId("CARD", "NEUTRALIZE")));
+        Equal(false, silentCards.Any(c => c.Id == new ModelId("CARD", "STRIKE_IRONCLAD")));
+
+        IReadOnlyList<CardModel> colorlessCards = SpireLabCardCatalog.GetCardsForFilter(
+            options.Single(o => o.Kind == LabCardPoolFilterKind.Colorless));
+        HashSet<ModelId> expectedColorless = ModelDb.CardPool<ColorlessCardPool>().AllCards
+            .Select(c => c.Id)
+            .Where(id => !deprecatedIds.Contains(id))
+            .ToHashSet();
+        Equal(true, expectedColorless.Count > 0);
+        Equal(true, colorlessCards.Select(c => c.Id).ToHashSet().SetEquals(expectedColorless));
+        Equal(false, colorlessCards.Any(c => c.Id == new ModelId("CARD", "STRIKE_IRONCLAD")));
+
+        IReadOnlyList<CardModel> ancientCards = SpireLabCardCatalog.GetCardsForFilter(
+            options.Single(o => o.Kind == LabCardPoolFilterKind.Ancient));
+        Equal(true, ancientCards.Count > 0);
+        Equal(true, ancientCards.All(c => c.Rarity == CardRarity.Ancient && !deprecatedIds.Contains(c.Id)));
+
+        IReadOnlyList<CardModel> specialCards = SpireLabCardCatalog.GetCardsForFilter(
+            options.Single(o => o.Kind == LabCardPoolFilterKind.SpecialShared));
+        Equal(true, specialCards.Count > 0);
+        Equal(false, specialCards.Any(c => deprecatedIds.Contains(c.Id)));
+
+        IReadOnlyList<LabCardCatalogEntry> entries = SpireLabCardCatalog.BuildEntries(
+            options.Single(o => o.Kind == LabCardPoolFilterKind.All), ironclad);
+        Equal(allCards.Count, entries.Count);
+        Equal(true, entries.All(e => !string.IsNullOrWhiteSpace(e.Title) && !string.IsNullOrWhiteSpace(e.DisplayText)));
+    }
+
+    private static void CombatCheatsAndConsoleContracts()
+    {
+        EnsureModelDbInitialized();
+
+        bool prevInvincible = SpireLabCombatCheats.Invincible;
+        bool prevInfiniteEnergy = SpireLabCombatCheats.InfiniteEnergy;
+        try
+        {
+            SpireLabCombatCheats.SetInvincible(false);
+            SpireLabCombatCheats.SetInfiniteEnergy(false);
+            Equal(false, SpireLabCombatCheats.Invincible);
+            Equal(false, SpireLabCombatCheats.InfiniteEnergy);
+
+            Equal(true, SpireLabCombatCheats.ToggleInvincible());
+            Equal(true, SpireLabCombatCheats.Invincible);
+            Equal(false, SpireLabCombatCheats.ToggleInvincible());
+            Equal(false, SpireLabCombatCheats.Invincible);
+
+            Equal(true, SpireLabCombatCheats.ToggleInfiniteEnergy());
+            Equal(true, SpireLabCombatCheats.InfiniteEnergy);
+            Equal(false, SpireLabCombatCheats.ToggleInfiniteEnergy());
+            Equal(false, SpireLabCombatCheats.InfiniteEnergy);
+
+            // Strict sandbox isolation gates: non-Lab runs must never be affected even when cheats are ON.
+            SpireLabCombatCheats.SetInvincible(true);
+            SpireLabCombatCheats.SetInfiniteEnergy(true);
+            Equal(false, SpireLabRunRegistry.IsCurrentRunLab());
+            Equal(false, SpireLabCombatCheats.ShouldPreventPlayerHpLoss(null));
+            Equal(false, SpireLabCombatCheats.ShouldKeepInfiniteEnergy(null));
+            Equal(false, SpireLabCombatCheats.ShouldKeepInfiniteEnergy(hasCombatState: true, isLabRun: false, infiniteEnergyEnabled: true));
+            Equal(false, SpireLabCombatCheats.ShouldKeepInfiniteEnergy(hasCombatState: false, isLabRun: true, infiniteEnergyEnabled: true));
+            Equal(false, SpireLabCombatCheats.ShouldKeepInfiniteEnergy(hasCombatState: true, isLabRun: true, infiniteEnergyEnabled: false));
+            Equal(true, SpireLabCombatCheats.ShouldKeepInfiniteEnergy(hasCombatState: true, isLabRun: true, infiniteEnergyEnabled: true));
+
+            Creature enemyCreature = (Creature)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Creature));
+            Creature playerCreature = (Creature)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Creature));
+            Player stubPlayer = (Player)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(Player));
+            PropertyInfo playerProp = typeof(Creature).GetProperty(nameof(Creature.Player), BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!;
+            if (playerProp.SetMethod != null)
+            {
+                playerProp.SetValue(playerCreature, stubPlayer);
+            }
+            else
+            {
+                typeof(Creature).GetField("<Player>k__BackingField", BindingFlags.NonPublic | BindingFlags.Instance)!
+                    .SetValue(playerCreature, stubPlayer);
+            }
+
+            Equal(false, enemyCreature.IsPlayer);
+            Equal(true, playerCreature.IsPlayer);
+            Equal(false, SpireLabCombatCheats.ShouldPreventPlayerHpLoss(enemyCreature, isLabRun: true, invincibleEnabled: true));
+            Equal(false, SpireLabCombatCheats.ShouldPreventPlayerHpLoss(playerCreature));
+            Equal(false, SpireLabCombatCheats.ShouldPreventPlayerHpLoss(playerCreature, isLabRun: false, invincibleEnabled: true));
+            Equal(false, SpireLabCombatCheats.ShouldPreventPlayerHpLoss(playerCreature, isLabRun: true, invincibleEnabled: false));
+            Equal(true, SpireLabCombatCheats.ShouldPreventPlayerHpLoss(playerCreature, isLabRun: true, invincibleEnabled: true));
+
+            // Harmony patch target contracts against installed sts2.dll.
+            MethodInfo loseHp = typeof(Creature).GetMethod(nameof(Creature.LoseHpInternal),
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!;
+            Equal(typeof(HpLossResult), loseHp.ReturnType);
+            Equal(true, typeof(HpLossResult).IsValueType);
+
+            MethodInfo killTargetMethods1 = typeof(LabInvincibleKillPatch)
+                .GetMethod("TargetMethods", BindingFlags.NonPublic | BindingFlags.Static)!;
+            var killCollectionTargets = ((IEnumerable<MethodBase>)killTargetMethods1.Invoke(null, null)!).ToList();
+            Equal(2, killCollectionTargets.Count);
+            Equal(true, killCollectionTargets.All(m => m is MethodInfo mi && mi.ReturnType == typeof(Task)));
+
+            MethodInfo killTargetMethods2 = typeof(LabInvincibleKillSinglePatch)
+                .GetMethod("TargetMethods", BindingFlags.NonPublic | BindingFlags.Static)!;
+            var killSingleTargets = ((IEnumerable<MethodBase>)killTargetMethods2.Invoke(null, null)!).ToList();
+            Equal(3, killSingleTargets.Count);
+            Equal(true, killSingleTargets.All(m => m is MethodInfo mi && mi.ReturnType == typeof(Task)));
+
+            MethodInfo loseEnergy = typeof(PlayerCombatState).GetMethod(nameof(PlayerCombatState.LoseEnergy))!;
+            Equal(typeof(void), loseEnergy.ReturnType);
+            MethodInfo hasResources = typeof(PlayerCombatState).GetMethod(nameof(PlayerCombatState.HasEnoughResourcesFor))!;
+            Equal(typeof(bool), hasResources.ReturnType);
+            Equal(true, hasResources.GetParameters()[1].IsOut);
+            MethodInfo resetEnergy = typeof(PlayerCombatState).GetMethod(nameof(PlayerCombatState.ResetEnergy))!;
+            Equal(typeof(void), resetEnergy.ReturnType);
+
+            // Console command contracts.
+            var godCmd = new LabGodCommand();
+            Equal("lab_god", godCmd.CmdName);
+            Equal(true, godCmd.Process(null, ["off"]).success);
+            Equal(false, SpireLabCombatCheats.Invincible);
+            Equal(true, godCmd.Process(null, ["on"]).success);
+            Equal(true, SpireLabCombatCheats.Invincible);
+            Equal(true, godCmd.Process(null, ["status"]).success);
+            Equal(false, godCmd.Process(null, ["bogus"]).success);
+
+            var energyCmd = new LabEnergyCommand();
+            Equal("lab_energy", energyCmd.CmdName);
+            Equal(true, energyCmd.Process(null, ["off"]).success);
+            Equal(false, SpireLabCombatCheats.InfiniteEnergy);
+            Equal(true, energyCmd.Process(null, ["on"]).success);
+            Equal(true, SpireLabCombatCheats.InfiniteEnergy);
+            Equal(true, energyCmd.Process(null, []).success);
+            Equal(false, energyCmd.Process(null, ["bogus"]).success);
+
+            var drawCmd = new LabDrawCommand();
+            Equal("lab_draw", drawCmd.CmdName);
+            Equal(false, drawCmd.Process(null, ["0"]).success);
+            Equal(false, drawCmd.Process(null, ["2"]).success);
+
+            var cardCmd = new LabCardCommand();
+            Equal("lab_card", cardCmd.CmdName);
+            Equal(false, cardCmd.Process(null, []).success);
+            Equal(false, cardCmd.Process(null, ["NONEXISTENT_CARD_XYZ"]).success);
+            Equal(false, cardCmd.Process(null, ["BASH", "invalidpile"]).success);
+            Equal(false, cardCmd.Process(null, ["BASH", "hand", "1"]).success);
+        }
+        finally
+        {
+            SpireLabCombatCheats.SetInvincible(prevInvincible);
+            SpireLabCombatCheats.SetInfiniteEnergy(prevInfiniteEnergy);
         }
     }
 

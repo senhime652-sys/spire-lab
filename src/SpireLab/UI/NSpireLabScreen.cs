@@ -805,7 +805,7 @@ internal static class SpireLabUi
     private static Font? _gameFont;
     private static bool _fontLookupAttempted;
 
-    internal static string Text(string chinese, string english) => LocManager.Instance.Language is "zhs" or "zht" ? chinese : english;
+    internal static string Text(string chinese, string english) => LocManager.Instance?.Language is "zhs" or "zht" ? chinese : english;
 
     internal static Font? GameFont
     {
@@ -831,7 +831,7 @@ internal static class SpireLabUi
     }
 
     internal static string ModelTitle(LocString title, ModelId id) =>
-        title.Exists() ? title.GetFormattedText() : id.Entry;
+        LocManager.Instance != null && title.Exists() ? title.GetFormattedText() : id.Entry;
 
     internal static Label MakeLabel(string text, int size, Color color)
     {

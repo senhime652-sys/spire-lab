@@ -26,10 +26,15 @@ SOFTWARE.
 
 using System.Globalization;
 using System.Text.Json;
+using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.DevConsole;
 using MegaCrit.Sts2.Core.DevConsole.ConsoleCommands;
+using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Logging;
+using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Runs;
 using SpireLab.Adapters;
 using SpireLab.Core;
 
@@ -58,6 +63,60 @@ public abstract class SpireLabConsoleCommand : AbstractConsoleCmd
         {
             return new CmdResult(false, ex.Message);
         }
+    }
+
+    protected static Player? ResolvePlayer(Player? issuingPlayer) =>
+        issuingPlayer ?? LocalContext.GetMe(RunManager.Instance.DebugOnlyGetState());
+
+    protected static bool TryRequireActiveLabPlayer(
+        Player? issuingPlayer,
+        string cmdName,
+        out Player? player,
+        out CmdResult failure)
+    {
+        if (!SpireLabRunRegistry.IsCurrentRunLab() || !CombatManager.Instance.IsInProgress ||
+            SpireLabLauncher.IsLaunching || SpireLabLauncher.IsReturningToMenu)
+        {
+            player = null;
+            failure = new CmdResult(false, $"Use {cmdName} during an active SpireLab combat.");
+            return false;
+        }
+
+        player = ResolvePlayer(issuingPlayer);
+        if (player == null || !player.Creature.IsAlive)
+        {
+            failure = new CmdResult(false, $"No living player available for {cmdName} in SpireLab combat.");
+            return false;
+        }
+
+        failure = default;
+        return true;
+    }
+
+    protected static CmdResult ProcessToggleOrStatus(
+        string[] args,
+        string cmdName,
+        string cmdArgs,
+        string featureLabel,
+        Func<bool> getState,
+        Action<bool> setState)
+    {
+        string scope = SpireLabRunRegistry.IsCurrentRunLab() ? "lab" : "outside_lab (takes effect in SpireLab combat only)";
+        if (args.Length == 0 || (args.Length == 1 && args[0].Equals("status", StringComparison.OrdinalIgnoreCase)))
+        {
+            return new CmdResult(true, $"SpireLab {featureLabel}: {(getState() ? "ON" : "OFF")} ({scope}).");
+        }
+        if (args.Length == 1 && args[0].Equals("on", StringComparison.OrdinalIgnoreCase))
+        {
+            setState(true);
+            return new CmdResult(true, $"SpireLab {featureLabel}: ON ({scope}).");
+        }
+        if (args.Length == 1 && args[0].Equals("off", StringComparison.OrdinalIgnoreCase))
+        {
+            setState(false);
+            return new CmdResult(true, $"SpireLab {featureLabel}: OFF ({scope}).");
+        }
+        return new CmdResult(false, $"Usage: {cmdName} {cmdArgs}");
     }
 }
 
@@ -306,5 +365,132 @@ public sealed class LabExportCommand : SpireLabConsoleCommand
         {
             return new CmdResult(false, ex.Message);
         }
+    }
+}
+
+public sealed class LabGodCommand : SpireLabConsoleCommand
+{
+    public override string CmdName => "lab_god";
+    public override string Args => "[on|off|status]";
+    public override string Description => "Toggle or inspect combat invincibility for SpireLab runs.";
+
+    public override CmdResult Process(Player? issuingPlayer, string[] args) =>
+        ProcessToggleOrStatus(
+            args,
+            CmdName,
+            Args,
+            "combat invincibility",
+            () => SpireLabCombatCheats.Invincible,
+            SpireLabCombatCheats.SetInvincible);
+}
+
+public sealed class LabEnergyCommand : SpireLabConsoleCommand
+{
+    public override string CmdName => "lab_energy";
+    public override string Args => "[on|off|status]";
+    public override string Description => "Toggle or inspect infinite energy for SpireLab runs.";
+
+    public override CmdResult Process(Player? issuingPlayer, string[] args) =>
+        ProcessToggleOrStatus(
+            args,
+            CmdName,
+            Args,
+            "infinite energy",
+            () => SpireLabCombatCheats.InfiniteEnergy,
+            enabled => SpireLabCombatCheats.SetInfiniteEnergy(enabled, ResolvePlayer(issuingPlayer)));
+}
+
+public sealed class LabDrawCommand : SpireLabConsoleCommand
+{
+    public override string CmdName => "lab_draw";
+    public override string Args => "[count]";
+    public override string Description => "Draw cards during an active SpireLab combat.";
+
+    public override CmdResult Process(Player? issuingPlayer, string[] args)
+    {
+        if (args.Length > 1)
+        {
+            return new CmdResult(false, $"Usage: {CmdName} {Args}");
+        }
+
+        int count = 1;
+        if (args.Length == 1 && (!int.TryParse(args[0], NumberStyles.None, CultureInfo.InvariantCulture, out count) || count <= 0))
+        {
+            return new CmdResult(false, "Draw count must be a positive integer.");
+        }
+
+        if (!TryRequireActiveLabPlayer(issuingPlayer, CmdName, out Player? player, out CmdResult failure))
+        {
+            return failure;
+        }
+
+        return Start(
+            () => SpireLabCombatCheats.DrawCardsAsync(player!, count),
+            $"Drawing {count} card(s) in SpireLab combat.");
+    }
+}
+
+public sealed class LabCardCommand : SpireLabConsoleCommand
+{
+    public override string CmdName => "lab_card";
+    public override string Args => "<card_id> [hand|draw|discard] [upgrade_level]";
+    public override string Description => "Add any card (cross-class, colorless, or ancient) into an active SpireLab combat.";
+
+    public override CmdResult Process(Player? issuingPlayer, string[] args)
+    {
+        if (args.Length is < 1 or > 3)
+        {
+            return new CmdResult(false, $"Usage: {CmdName} {Args}");
+        }
+
+        ModelId cardId;
+        try
+        {
+            cardId = SpireLabLoadoutPreset.ParseId(args[0], "CARD");
+        }
+        catch (Exception ex) when (ex is ArgumentException or FormatException)
+        {
+            return new CmdResult(false, $"Invalid card ID '{args[0]}': {ex.Message}");
+        }
+
+        if (cardId.Category != "CARD" || ModelDb.GetByIdOrNull<CardModel>(cardId) is not { } card)
+        {
+            return new CmdResult(false, $"Unknown card '{args[0]}' (resolved as '{cardId}').");
+        }
+
+        PileType targetPile = PileType.Hand;
+        if (args.Length >= 2)
+        {
+            switch (args[1].ToLowerInvariant())
+            {
+                case "hand":
+                    targetPile = PileType.Hand;
+                    break;
+                case "draw":
+                    targetPile = PileType.Draw;
+                    break;
+                case "discard":
+                    targetPile = PileType.Discard;
+                    break;
+                default:
+                    return new CmdResult(false, $"Invalid pile '{args[1]}'. Expected hand, draw, or discard.");
+            }
+        }
+
+        int upgradeLevel = 0;
+        if (args.Length == 3 && !int.TryParse(args[2], NumberStyles.None, CultureInfo.InvariantCulture, out upgradeLevel))
+        {
+            return new CmdResult(false, "Upgrade level must be a nonnegative integer.");
+        }
+
+        if (!TryRequireActiveLabPlayer(issuingPlayer, CmdName, out Player? player, out CmdResult failure))
+        {
+            return failure;
+        }
+
+        string upgradeSuffix = upgradeLevel > 0 ? $" +{Math.Min(upgradeLevel, Math.Max(0, card.MaxUpgradeLevel))}" : "";
+        return Start(
+            () => SpireLabCombatCheats.AddCardInCombatAsync(player!, card, targetPile, upgradeLevel),
+            $"Adding {card.Id}{upgradeSuffix} to {targetPile} pile.");
     }
 }
