@@ -1,5 +1,7 @@
 using System.Reflection;
+using Godot;
 using HarmonyLib;
+using MegaCrit.Sts2.Core.Assets;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Context;
@@ -10,6 +12,7 @@ using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Nodes.Cards;
 using MegaCrit.Sts2.Core.Runs;
 
 namespace SpireLab.Core;
@@ -259,5 +262,73 @@ internal static class LabInfiniteEnergyResetPatch
         }
 
         SpireLabCombatCheats.EnsureMinimumEnergy(__instance);
+    }
+}
+
+// Guards pooled NCard instances against ObjectDisposedException on ShaderMaterial fields
+// (e.g. _canvasGroupMaskMaterial for Ancient cards) after AssetCache.UnloadMissedCacheAssets() runs on combat entry.
+[HarmonyPatch(typeof(NCard), "Reload")]
+internal static class LabNCardDisposedMaterialGuardPatch
+{
+    private static readonly FieldInfo?[] CachedMaterialFields =
+    [
+        AccessTools.Field(typeof(NCard), "_portraitBlurMaterial"),
+        AccessTools.Field(typeof(NCard), "_canvasGroupMaskBlurMaterial"),
+        AccessTools.Field(typeof(NCard), "_canvasGroupBlurMaterial"),
+        AccessTools.Field(typeof(NCard), "_canvasGroupMaskMaterial")
+    ];
+
+    private static readonly string[] CardMaterialPaths =
+    [
+        "res://scenes/cards/card_portrait_blur_material.tres",
+        "res://scenes/cards/card_canvas_group_mask_blur_material.tres",
+        "res://scenes/cards/card_canvas_group_blur_material.tres",
+        "res://scenes/cards/card_canvas_group_mask_material.tres"
+    ];
+
+    private static void Prefix(NCard __instance)
+    {
+        for (int i = 0; i < CachedMaterialFields.Length; i++)
+        {
+            FieldInfo? field = CachedMaterialFields[i];
+            if (field == null)
+            {
+                continue;
+            }
+            if (field.GetValue(__instance) is GodotObject obj && !GodotObject.IsInstanceValid(obj))
+            {
+                field.SetValue(__instance, null);
+                EnsureCacheMaterialValid(CardMaterialPaths[i]);
+            }
+        }
+
+        string? framePath = __instance.Model?.Pool?.FrameMaterialPath;
+        if (!string.IsNullOrEmpty(framePath))
+        {
+            EnsureCacheMaterialValid(framePath);
+        }
+    }
+
+    private static void EnsureCacheMaterialValid(string path)
+    {
+        try
+        {
+            if (PreloadManager.Cache.ContainsKey(path))
+            {
+                Material cached = PreloadManager.Cache.GetMaterial(path);
+                if (!GodotObject.IsInstanceValid(cached))
+                {
+                    Material? fresh = ResourceLoader.Load<Material>(path);
+                    if (fresh != null)
+                    {
+                        PreloadManager.Cache.SetAsset(path, fresh);
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Let NCard.Reload fall back to PreloadManager.Cache.GetMaterial on demand.
+        }
     }
 }

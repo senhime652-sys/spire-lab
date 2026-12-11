@@ -782,6 +782,12 @@ internal static class P0ContractTests
             Equal(true, hasResources.GetParameters()[1].IsOut);
             MethodInfo resetEnergy = typeof(PlayerCombatState).GetMethod(nameof(PlayerCombatState.ResetEnergy))!;
             Equal(typeof(void), resetEnergy.ReturnType);
+            MethodInfo nCardReload = typeof(MegaCrit.Sts2.Core.Nodes.Cards.NCard).GetMethod("Reload", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            Equal(true, nCardReload != null);
+            foreach (string fieldName in new[] { "_portraitBlurMaterial", "_canvasGroupMaskBlurMaterial", "_canvasGroupBlurMaterial", "_canvasGroupMaskMaterial" })
+            {
+                Equal(true, typeof(MegaCrit.Sts2.Core.Nodes.Cards.NCard).GetField(fieldName, BindingFlags.Instance | BindingFlags.NonPublic) != null);
+            }
 
             // Console command contracts.
             var godCmd = new LabGodCommand();
